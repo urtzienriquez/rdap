@@ -88,6 +88,16 @@ static void exit_from_reader(void) {
   _exit(0);
 }
 
+// R crashed (the crash handler, its report sent): what R's own crash handler does too, the
+// program's processes ended and its temporary directory removed. Not async-signal-safe (nftw
+// allocates): the alarm ends a handler stuck on a lock the crash left held
+void debugger_crash_cleanup(void) {
+  alarm(2);
+  end_children();
+  if (R_TempDir && *R_TempDir) nftw(R_TempDir, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+  alarm(0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // files, probes, breakpoints
 

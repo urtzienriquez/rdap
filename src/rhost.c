@@ -258,6 +258,7 @@ static void on_crash(int sig) {
     snprintf(msg, sizeof msg,
              "\nrdap: R crashed (%s), in compiled code called after the R statement at %s\n", what, where);
     dap_crash(msg, 128 + sig);
+    debugger_crash_cleanup();
   }
   signal(sig, SIG_DFL);
   raise(sig);

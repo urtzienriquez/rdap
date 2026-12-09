@@ -44,6 +44,7 @@ void debugger_service_running(void);    // handle what can be handled while R ru
 const char *debugger_browser_stop(void); // a browser() prompt: stop there, then what to type
 void debugger_quit(int status);          // R's quit(): end the session
 void debugger_crash_location(char *buf, size_t n);
+void debugger_crash_cleanup(void);
 void crash_handlers_install(void);
 
 // probes and files (registered with R)
