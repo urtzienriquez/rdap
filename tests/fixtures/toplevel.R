@@ -1,0 +1,8 @@
+cat("nframe", sys.nframe(), "\n")
+if (sys.nframe() == 0L) cat("main ran\n")
+f <- function() warning("inner")
+f()
+warning("top")
+df <- data.frame(a = integer())
+cat("RDAP", Sys.getenv("RDAP"), "RLS_ID", Sys.getenv("RLS_ID", "unset"), "\n")
+stop("boom")

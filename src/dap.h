@@ -20,6 +20,10 @@ Json *dap_next(bool block);
 bool dap_pending(void); // cheap: anything queued?
 Json *dap_next_timeout(int ms); // dap_next(), waiting at most `ms`
 void dap_unget(Json *msg);       // back to the front of the queue
+// readable (poll()) when a message has been queued since dap_wake_clear(): to wait for messages and
+// something else at once
+int dap_wake_fd(void);
+void dap_wake_clear(void);
 int dap_request(const char *command, Json *args); // a request to the client; returns its seq
 
 void dap_send(Json *msg); // adds "seq"; frees msg

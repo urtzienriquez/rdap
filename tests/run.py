@@ -719,6 +719,202 @@ def idle_cpu(c):
         t.close()
 
 
+@test
+def step_out_of_a_reused_environment(c):
+    """the depth of a frame isn't kept on its environment (evalq() runs code in one at different
+    depths), nor is anything left on the program's environments"""
+    c.start(fx("depth.R"), {fx("depth.R"): [10, 7]})
+    _, frames = c.stopped()
+    c.request("next", threadId=1)  # over shallow(): evalq(..., e) one frame down
+    _, frames = c.stopped()
+    eq(where(frames[0]), ("depth.R", "depth.R", 11), "step over")
+    c.request("continue", threadId=1)
+    _, frames = c.stopped()
+    eq(where(frames[0])[2], 7, "the breakpoint in evalq(), three frames down")
+    c.request("stepOut", threadId=1)
+    _, frames = c.stopped()
+    eq(where(frames[0]), ("depth.R", "depth.R", 12), "step out")
+    c.request("setBreakpoints", source={"path": fx("depth.R")}, breakpoints=[])
+    c.request("continue", threadId=1)
+    eq(c.finish(), 0, "exit code")
+    eq(c.output("stdout"), "NULL\n", "a function's environment has no attributes")
+
+
+@test
+def step_in_leaves_promises_be(c):
+    """stepping into print(x), x an argument not evaluated yet, doesn't evaluate it (with breakpoints
+    off): g() runs when print() needs x, and stops at its breakpoint"""
+    c.start(fx("promise.R"), {fx("promise.R"): [7, 2]})
+    _, frames = c.stopped()
+    eq(where(frames[0]), ("f()", "promise.R", 7), "at print(x)")
+    c.request("stepIn", threadId=1)
+    body, frames = c.stopped()
+    eq((body["reason"], where(frames[0])), ("breakpoint", ("g()", "promise.R", 2)), "g()'s breakpoint")
+    c.request("setBreakpoints", source={"path": fx("promise.R")}, breakpoints=[])
+    c.request("continue", threadId=1)
+    eq(c.finish(), 0, "exit code")
+    eq(c.output("stdout"), "before print\ng runs\n[1] 42\n", "output")
+
+
+@test
+def handled_errors_turned_off(c):
+    c.start(fx("handled_loop.R"), filters=("uncaught", "handled"))
+    body, _ = c.stopped()
+    eq(body.get("text"), "boom", "the first handled error")
+    c.request("setExceptionBreakpoints", filters=["uncaught"])
+    c.request("continue", threadId=1)
+    eq(c.finish(), 0, "no more stops")
+    eq(len([e for e in c.events if e["event"] == "stopped"]), 1, "stops")
+
+
+def rtmp_dirs():
+    import glob
+    return set(glob.glob(os.path.join(os.environ.get("TMPDIR", "/tmp"), "Rtmp*")))
+
+
+def sleeps_of(pid):
+    """the sleep 77 processes in rdap's process group"""
+    out = []
+    for p in os.listdir("/proc"):
+        try:
+            if p.isdigit() and os.getpgid(int(p)) == pid and open(f"/proc/{p}/cmdline").read() == "sleep\x0077\x00":
+                out.append(int(p))
+        except OSError:
+            pass
+    return out
+
+
+@test
+def terminate_ends_child_processes(c):
+    before = rtmp_dirs()
+    c.start(fx("children.R"))
+    pid = c.proc.pid
+    end = time.time() + 5
+    while not sleeps_of(pid) and time.time() < end:
+        time.sleep(0.05)
+    eq(len(sleeps_of(pid)), 1, "the program's child process")
+    c.request("terminate")
+    c.proc.wait(timeout=5)
+    time.sleep(0.2)
+    left = sleeps_of(pid)
+    for p in left:
+        os.kill(p, 9)
+    eq(left, [], "child processes left")
+    eq(rtmp_dirs() - before, set(), "R's temporary directory left")
+
+
+@test
+def client_gone_during_an_endless_evaluation(c):
+    before = rtmp_dirs()
+    c.start(fx("basic.R"), {fx("basic.R"): [2]})
+    _, frames = c.stopped()
+    c.send("evaluate", expression="repeat {}", frameId=frames[0]["id"], context="repl")
+    time.sleep(0.3)
+    c.proc.stdin.close()
+    eq(c.proc.wait(timeout=5), 0, "rdap exits")
+    eq(rtmp_dirs() - before, set(), "R's temporary directory left")
+
+
+@test
+def utf8_output(c):
+    """a child's output, read in pieces that cut characters in two, arrives whole"""
+    c.start(fx("utf8.R"))
+    eq(c.finish(), 0, "exit code")
+    eq(c.output("stdout"), "a" + "\u00e9" * 6000 + "\nend\n", "output")
+
+
+@test
+def requests_while_waiting_for_input(c):
+    c.terminal = True
+    c.start(fx("input.R"))
+    c.term_expect("Name: ")
+    r = c.request("setBreakpoints", source={"path": fx("input.R")}, breakpoints=[{"line": 4}], timeout=3)
+    eq(r["body"]["breakpoints"][0]["verified"], True, "answered while the program waits")
+    c.request("threads", timeout=3)
+    c.term_type("Rdap\n")
+    c.term_expect("Number: ")
+    c.term_type("21\n")
+    _, frames = c.stopped()
+    eq(where(frames[0]), ("input.R", "input.R", 4), "the breakpoint")
+    c.request("continue", threadId=1)
+    eq(c.finish(), 0, "exit code")
+
+
+@test
+def source_exprs(c):
+    c.start(fx("exprs.R"), {fx("sub.R"): [2]})
+    _, frames = c.stopped()
+    eq([where(f) for f in frames], [("sub.R", "sub.R", 2), ("exprs.R", "exprs.R", 1)], "parse(<file>)'s code")
+    c.request("continue", threadId=1)
+    eq(c.finish(), 0, "exit code")
+    eq(c.output("stdout"), "[1] 11\nlocal w: 5 \nsub_y: 2 exists w: FALSE \n", "output")
+
+
+@test
+def braceless_bodies(c):
+    """the body of an if, a for, a while without braces has a probe of its own: breakpoints on its
+    line, and a pause in an endless loop"""
+    path = fx("nobrace.R")
+    res = c.start(path, {path: [3, 6]}, stopOnEntry=True)
+    c.stopped()
+    hits = []
+    for _ in range(4):
+        c.request("continue", threadId=1)
+        _, frames = c.stopped()
+        hits.append(frames[0]["line"])
+    eq(hits, [3, 6, 6, 6], "the breakpoints")
+    c.request("setBreakpoints", source={"path": path}, breakpoints=[])
+    c.request("continue", threadId=1)
+    time.sleep(0.3)
+    c.request("pause", threadId=1)
+    body, frames = c.stopped()
+    eq((body["reason"], frames[0]["line"]), ("pause", 8), "paused in while (TRUE) i <- i + 1")
+    c.request("next", threadId=1)  # (the body, on the same line: not a stop by iteration)
+    body, frames = c.stopped()
+    eq((body["reason"], frames[0]["line"]), ("step", 8), "step: the next round")
+    c.request("terminate")
+    c.event("terminated")
+
+
+@test
+def output_order(c):
+    """child processes' output and R's, in the order it was written"""
+    c.start(fx("order.R"))
+    eq(c.finish(), 0, "exit code")
+    expected = "".join(f"R {i} \nC {i}\n" for i in range(1, 201)) + "last\n"
+    eq(c.output("stdout"), expected, "output")
+
+
+@test
+def toplevel_like_rscript(c):
+    c.start(fx("toplevel.R"), filters=(), env={"RLS_ID": "1", "R_PROFILE_USER": fx("profile.R")})
+    eq(c.finish(), 1, "exit code")
+    out, err = c.output("stdout"), c.output("stderr")
+    for s in ("profile sees RDAP = 1", "nframe 0", "main ran", "RDAP 1 RLS_ID unset"):
+        if s not in out:
+            raise AssertionError(f"{s!r} not in stdout: {out!r}")
+    for s in ("Warning in f() : inner", "Warning: top", "Error: boom"):
+        if s not in err:
+            raise AssertionError(f"{s!r} not in stderr: {err!r}")
+    if "eval(" in err:
+        raise AssertionError("rdap's own calls in messages: " + err)
+
+
+@test
+def odd_requests(c):
+    c.start(fx("toplevel.R"), {fx("toplevel.R"): [7]}, filters=())
+    _, frames = c.stopped()
+    r = c.request("stackTrace", threadId=1, startFrame=-5, levels=1)["body"]
+    eq(len(r["stackFrames"]), 1, "a negative startFrame")
+    df = c.locals(frames[0]["id"], "Global")["df"]
+    rows = c.children(df["variablesReference"])["[rows]"]
+    eq((rows["value"], rows["variablesReference"]), ("0 rows", 0), "a data frame without rows")
+    eq(c.children(c.evaluate("df[0, , drop = FALSE]", frames[0]["id"], context="watch")["body"]["variablesReference"])["a"]["value"],
+       "integer(0)", "its column")
+    c.request("continue", threadId=1)
+    eq(c.finish(), 1, "exit code")
+
+
 # ----------------------------------------------------------------------------------------------
 
 

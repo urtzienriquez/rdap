@@ -10,7 +10,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #define R_INTERFACE_PTRS 1
@@ -44,12 +46,33 @@ static int term_fd = -1; // the program's terminal (runInTerminal), if any
 static int cap_fd[2] = {-1, -1}; // read ends: stdout, stderr
 static pthread_mutex_t cap_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static bool cap_read(int which) {
-  char buf[8192];
-  ssize_t n = read(cap_fd[which], buf, sizeof buf);
-  if (n <= 0) return false;
-  dap_output(which ? "stderr" : "stdout", buf, (size_t)n);
-  return true;
+static char cap_carry[2][4]; // a UTF-8 character a read cut short: goes with the next read
+static size_t cap_ncarry[2];
+
+// the length of the incomplete UTF-8 character that ends buf (0: none)
+static size_t utf8_tail(const char *buf, size_t n) {
+  for (size_t k = 1; k <= 3 && k <= n; k++) {
+    unsigned char c = (unsigned char)buf[n - k];
+    if ((c & 0xc0) == 0x80) continue; // (a continuation byte)
+    size_t len = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+    return len > k ? k : 0;
+  }
+  return 0;
+}
+
+// reads at most `max` bytes (and at most 8192)
+static ssize_t cap_read(int which, size_t max) {
+  char buf[8192 + sizeof cap_carry[0]];
+  size_t carry = cap_ncarry[which];
+  memcpy(buf, cap_carry[which], carry);
+  if (max > sizeof buf - sizeof cap_carry[0]) max = sizeof buf - sizeof cap_carry[0];
+  ssize_t n = read(cap_fd[which], buf + carry, max);
+  if (n <= 0) return n;
+  size_t len = carry + (size_t)n, tail = utf8_tail(buf, len);
+  memcpy(cap_carry[which], buf + len - tail, tail);
+  cap_ncarry[which] = tail;
+  dap_output(which ? "stderr" : "stdout", buf, len - tail);
+  return n;
 }
 
 // A pipe whose writers are all gone (fd 1/2 pointed at the program's terminal) is at its end for
@@ -67,7 +90,7 @@ static void *cap_main(void *arg) {
     for (int i = 0; i < 2; i++) {
       if (p[i].fd < 0 || !p[i].revents) continue;
       bool data = false;
-      if (p[i].revents & POLLIN) data = cap_read(i);
+      if (p[i].revents & POLLIN) data = cap_read(i, SIZE_MAX) > 0;
       if (!data && (p[i].revents & (POLLHUP | POLLERR | POLLNVAL))) { // (what was left: read)
         p[i].fd = -1;
         open--;
@@ -99,9 +122,21 @@ void capture_drain(void) {
   fflush(stdout);
   fflush(stderr);
   pthread_mutex_lock(&cap_mu);
-  for (int i = 0; i < 2; i++)
-    while (cap_read(i)) {
-    }
+  for (int i = 0; i < 2; i++) { // what's there now (a process that writes without end: not all it writes)
+    int avail = 0;
+    if (ioctl(cap_fd[i], FIONREAD, &avail) != 0) continue;
+    for (ssize_t n; avail > 0 && (n = cap_read(i, (size_t)avail)) > 0;) avail -= (int)n;
+  }
+  pthread_mutex_unlock(&cap_mu);
+}
+
+void capture_end(void) {
+  capture_drain();
+  pthread_mutex_lock(&cap_mu);
+  for (int i = 0; i < 2; i++) { // (a character cut short for good: U+FFFD)
+    dap_output(i ? "stderr" : "stdout", cap_carry[i], cap_ncarry[i]);
+    cap_ncarry[i] = 0;
+  }
   pthread_mutex_unlock(&cap_mu);
 }
 
@@ -122,6 +157,7 @@ static void con_write(const char *buf, int len, int otype) {
     }
     return;
   }
+  capture_drain(); // (what C code and child processes wrote before this: first)
   dap_output(otype ? "stderr" : "stdout", buf, (size_t)len);
 }
 
@@ -135,13 +171,20 @@ void rhost_terminal_write(const char *s) {
   if (term_fd >= 0) con_write(s, (int)strlen(s), 0);
 }
 
-// a line typed in the terminal (without its newline); false at its end
+// a line typed in the terminal (without its newline); false at its end. While it waits, requests
+// that don't need the program stopped are answered (breakpoints set, ...)
 static bool terminal_line(const char *prompt, char *buf, int len) {
   con_write(prompt, (int)strlen(prompt), 0);
   int n = 0;
   while (n < len - 2) {
+    dap_wake_clear();
+    debugger_service_running();
+    struct pollfd p[2] = {{term_fd, POLLIN, 0}, {dap_wake_fd(), POLLIN, 0}};
+    if (poll(p, p[1].fd >= 0 ? 2 : 1, -1) < 0 && errno != EINTR) break;
+    if (!p[0].revents) continue;
     char c;
     ssize_t r = read(term_fd, &c, 1);
+    if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
     if (r <= 0) return n > 0 ? (buf[n] = 0, true) : false;
     if (c == '\n') break;
     if (c != '\r') buf[n++] = c;
@@ -243,6 +286,7 @@ static const R_CallMethodDef call_methods[] = {
     {"rdap_swap_body", (DL_FUNC)rdap_swap_body, 2},
     {"rdap_instrument_closures", (DL_FUNC)rdap_instrument_closures, 2},
     {"rdap_env_bindings", (DL_FUNC)rdap_env_bindings, 1},
+    {"rdap_peek", (DL_FUNC)rdap_peek, 3},
     {"rdap_scope_end", (DL_FUNC)rdap_scope_end, 1},
     {"rdap_program_end", (DL_FUNC)rdap_program_end, 0},
     {NULL, NULL, 0},
@@ -282,6 +326,10 @@ bool rhost_init(int nargs, char **args, char *err, size_t errlen) {
   int argc = nbase + nargs;
   if (nargs == 0) argc--; // no "--args"
 
+  // the profiles can tell they run in rdap (RDAP=1); and they're not a REPL an editor's language
+  // server (rls) should hear from: its console hook is enabled by $RLS_ID
+  setenv("RDAP", "1", 1);
+  unsetenv("RLS_ID");
   Rf_initialize_R(argc, argv);
   R_Interactive = TRUE;
   set_console();

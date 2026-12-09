@@ -35,6 +35,11 @@ int main(int argc, char **argv) {
 
   // the protocol keeps the original stdin/stdout; R (and whatever it runs) gets /dev/null and
   // pipes that become output events
+  // a process group of its own, for the program and the processes it starts (system(), workers):
+  // ending the session ends them all. (Not when talking to a terminal, by hand: a process group
+  // that isn't the terminal's foreground one can't read from it.) The program's own terminal
+  // (runInTerminal) isn't rdap's controlling terminal, so it isn't affected.
+  if (!isatty(0)) setpgid(0, 0);
   int in = fcntl(0, F_DUPFD_CLOEXEC, 3);
   int out = fcntl(1, F_DUPFD_CLOEXEC, 3);
   int devnull = open("/dev/null", O_RDONLY);

@@ -1,6 +1,8 @@
+#define _GNU_SOURCE
 #include "dap.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -24,6 +26,7 @@ static Node *q_head, *q_tail;
 static pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t q_cv = PTHREAD_COND_INITIALIZER;
 static atomic_int q_len;
+static int wake[2] = {-1, -1}; // a byte for every message queued (see dap_wake_fd())
 
 static DapReaderHook reader_hook;
 
@@ -31,6 +34,21 @@ void dap_init(int in, int out, const char *log_path) {
   in_fd = in;
   out_fd = out;
   if (log_path && *log_path) log_file = fopen(log_path, "w");
+  if (pipe2(wake, O_CLOEXEC | O_NONBLOCK) != 0) wake[0] = wake[1] = -1;
+}
+
+int dap_wake_fd(void) { return wake[0]; }
+
+void dap_wake_clear(void) {
+  char buf[256];
+  while (wake[0] >= 0 && read(wake[0], buf, sizeof buf) > 0) {
+  }
+}
+
+static void wake_up(void) {
+  if (wake[1] < 0) return;
+  ssize_t w = write(wake[1], "", 1); // (full: it's readable anyway)
+  (void)w;
 }
 
 void dap_log(const char *fmt, ...) {
@@ -169,6 +187,7 @@ static void enqueue(Json *msg) {
   atomic_fetch_add(&q_len, 1);
   pthread_cond_signal(&q_cv);
   pthread_mutex_unlock(&q_mu);
+  wake_up();
 }
 
 Json *dap_next(bool block) {

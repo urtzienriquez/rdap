@@ -308,6 +308,22 @@ static void put(Buf *b, const char *s, size_t n) {
 }
 static void puts_(Buf *b, const char *s) { put(b, s, strlen(s)); }
 
+// the length of the UTF-8 character at p (a lead byte >= 0x80), 0 if it isn't a valid one
+static size_t utf8_len(const unsigned char *p) {
+  size_t n;
+  unsigned cp;
+  if (p[0] >= 0xc2 && p[0] <= 0xdf) n = 2, cp = p[0] & 0x1f;
+  else if (p[0] >= 0xe0 && p[0] <= 0xef) n = 3, cp = p[0] & 0x0f;
+  else if (p[0] >= 0xf0 && p[0] <= 0xf4) n = 4, cp = p[0] & 0x07;
+  else return 0;
+  for (size_t i = 1; i < n; i++) {
+    if ((p[i] & 0xc0) != 0x80) return 0; // (the terminating 0 too)
+    cp = cp << 6 | (p[i] & 0x3f);
+  }
+  if ((n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10ffff)) || (cp >= 0xd800 && cp <= 0xdfff)) return 0;
+  return n;
+}
+
 static void put_string(Buf *b, const char *s) {
   put(b, "\"", 1);
   for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
@@ -324,8 +340,16 @@ static void put_string(Buf *b, const char *s) {
         char esc[8];
         snprintf(esc, sizeof esc, "\\u%04x", *p);
         puts_(b, esc);
-      } else {
+      } else if (*p < 0x80) {
         put(b, (const char *)p, 1);
+      } else { // UTF-8; what isn't (a byte of something else, a character cut short) becomes U+FFFD
+        size_t n = utf8_len(p);
+        if (n) {
+          put(b, (const char *)p, n);
+          p += n - 1;
+        } else {
+          puts_(b, "\xef\xbf\xbd");
+        }
       }
     }
   }

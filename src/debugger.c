@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -53,11 +54,38 @@ static void terminal_close(void) {
   term_pid = 0;
 }
 
+// The session is over before the program is: the processes it started go too (its process group,
+// rdap's own: see main()), as they would with Ctrl-C in a terminal. (A program that ended, or quit(),
+// leaves what it started in the background running, as with Rscript.)
+static void end_children(void) {
+  if (atomic_load(&g_state) == ST_DONE || getpgrp() != getpid()) return; // (not a group of its own: the editor's)
+  signal(SIGTERM, SIG_IGN);
+  kill(0, SIGTERM);
+}
+
 static void exit_now(int code) {
   terminal_close();
-  capture_drain();
+  end_children();
+  capture_end();
   R_CleanTempDir();
   _exit(code);
+}
+
+static int remove_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
+  (void)st;
+  (void)flag;
+  (void)ftw;
+  remove(path);
+  return 0;
+}
+
+// exiting from the reader thread, R busy (in the program, or an evaluation that doesn't end): no R
+// from here; its temporary directory (R_CleanTempDir()) is removed by hand
+static void exit_from_reader(void) {
+  terminal_close();
+  end_children();
+  if (R_TempDir && *R_TempDir) nftw(R_TempDir, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+  _exit(0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -287,7 +315,7 @@ static void set_breakpoints(const Json *req) {
 
 static void set_exception_breakpoints(const Json *req) {
   Json *filters = json_get(json_get(req, "arguments"), "filters");
-  break_uncaught = break_warning = false;
+  break_uncaught = break_warning = break_handled = false;
   for (Json *f = filters ? filters->child : NULL; f; f = f->next) {
     if (f->type != J_STR) continue;
     if (strcmp(f->s, "uncaught") == 0) break_uncaught = true;
@@ -525,20 +553,20 @@ static void stop_here(const char *reason, SEXP top, SEXP top_env_expected, int p
   atomic_store(&g_state, ST_RUNNING);
 }
 
-// the depth of the frame whose environment is rho: it doesn't change while the frame lives, so it's
-// worked out once and kept on the environment (the global environment: every time, its code runs
-// at different depths: a script's, a sourced file's)
+// the depth of the frame whose environment is rho: sys.nframe() evaluated there (the innermost frame
+// with that environment). Nothing is kept on the environment: it's the program's, and one environment
+// can be several frames' in turn, at different depths (evalq(..., e), with(), source(local = e)).
+// (Not R_tryEval(): its top-level context would hide the frames below it from sys.nframe(); this
+// evaluation runs no code of the program's, and can't fail.) The global environment: the depth of
+// the code running now (a script's top level, a sourced file's, a promise's)
 static int frame_depth(SEXP rho) {
-  static SEXP s_depth;
-  if (!s_depth) s_depth = Rf_install(".rdap_depth");
   if (rho == R_GlobalEnv || TYPEOF(rho) != ENVSXP) return current_depth();
-  SEXP d = Rf_getAttrib(rho, s_depth);
-  if (TYPEOF(d) == INTSXP) return INTEGER(d)[0];
-  int depth = current_depth();
-  SEXP v = PROTECT(Rf_ScalarInteger(depth));
-  Rf_setAttrib(rho, s_depth, v);
-  UNPROTECT(1);
-  return depth;
+  static SEXP call;
+  if (!call) {
+    call = Rf_lang1(Rf_findFun(Rf_install("sys.nframe"), R_BaseEnv));
+    R_PreserveObject(call);
+  }
+  return Rf_asInteger(Rf_eval(call, rho));
 }
 
 static bool step_matches(int id, SEXP rho) {
@@ -634,8 +662,8 @@ SEXP rdap_probe(SEXP call, SEXP op, SEXP args, SEXP rho) {
 
   // right after a stop, another statement on the same line doesn't stop again (the same one
   // does: a loop's next iteration)
-  bool same_spot = probes_since_resume == 1 && rho == last_stop_env && probes[id].line == last_stop_line &&
-                   id != last_stop_probe;
+  bool same_line = rho == last_stop_env && probes[id].line == last_stop_line && id != last_stop_probe;
+  bool same_spot = probes_since_resume == 1 && same_line;
   if (fbp_pending && (fbp_dirty || toplevel)) fbps_place();
   if (handled_dirty) handled_hook_apply();
   if (toplevel) instrument_new_namespaces(); // (load_all() ran?)
@@ -644,7 +672,9 @@ SEXP rdap_probe(SEXP call, SEXP op, SEXP args, SEXP rho) {
   char *watch_text = NULL;
   if (nwatches && check_watches(prev_probe, &hit_ids, &watch_text)) reason = "data breakpoint";
   if (!reason && !same_spot && probes[id].nbps && check_breakpoints(id, rho, &hit_ids)) reason = "breakpoint";
-  if (!reason && !same_spot && step_mode != STEP_NONE && step_matches(id, rho)) reason = "step";
+  // (a step doesn't stop on the line it's from again, in that frame, unless at the statement it's from
+  // (a loop's next round): for (i in x) total <- total + i, on one line, is stepped over at once)
+  if (!reason && !same_line && step_mode != STEP_NONE && step_matches(id, rho)) reason = "step";
   if (!reason && atomic_load(&g_pause)) reason = "pause";
   if (!reason) return R_NilValue;
 
@@ -789,6 +819,47 @@ SEXP rdap_env_bindings(SEXP env) {
   return out;
 }
 
+// a value without running the program's code: a promise's value if it was evaluated (or if its
+// code is a constant, or a variable whose value can be had so); a lazy-loaded one (a package's) is
+// loaded. NULL: it would take running code (an argument not evaluated yet: f(g()))
+static SEXP peek(SEXP sym, SEXP env, bool fn_only, int depth);
+
+static SEXP peek_promise(SEXP p, int depth) {
+  if (PRVALUE(p) != R_UnboundValue) return PRVALUE(p);
+  SEXP code = R_PromiseExpr(p);
+  if (TYPEOF(code) == SYMSXP) return depth < 20 && PRENV(p) != R_NilValue ? peek(code, PRENV(p), false, depth + 1) : NULL;
+  if (TYPEOF(code) == LANGSXP) {
+    static SEXP s_fetch;
+    if (!s_fetch) s_fetch = Rf_install("lazyLoadDBfetch");
+    return CAR(code) == s_fetch ? Rf_eval(p, R_BaseEnv) : NULL;
+  }
+  return TYPEOF(code) == PROMSXP ? peek_promise(code, depth + 1) : code;
+}
+
+// `sym` seen from `env` (fn_only: as a call's function is: only functions count)
+static SEXP peek(SEXP sym, SEXP env, bool fn_only, int depth) {
+  for (SEXP e = env; TYPEOF(e) == ENVSXP && e != R_EmptyEnv; e = R_ParentEnv(e)) {
+    if (!R_existsVarInFrame(e, sym)) continue;
+    if (R_BindingIsActive(sym, e)) return NULL;
+    SEXP v = Rf_findVarInFrame3(e, sym, TRUE);
+    if (v == R_UnboundValue || v == R_MissingArg) continue;
+    if (TYPEOF(v) == PROMSXP) {
+      v = peek_promise(v, depth);
+      if (!v) return NULL; // (what R would find would need running code)
+    }
+    if (!fn_only || Rf_isFunction(v)) return v;
+  }
+  return NULL;
+}
+
+// .Call(rdap_peek, name, env, functions): the value `name` has in `env` (as get0() would find it;
+// functions: as a call's function), without running the program's code; NULL if that can't be
+SEXP rdap_peek(SEXP name, SEXP env, SEXP functions) {
+  if (!Rf_isString(name) || XLENGTH(name) != 1 || TYPEOF(env) != ENVSXP) Rf_error("rdap_peek: expected a name and an environment");
+  SEXP v = peek(Rf_installTrChar(STRING_ELT(name, 0)), env, Rf_asLogical(functions) == TRUE, 0);
+  return v ? v : R_NilValue;
+}
+
 // ---------------------------------------------------------------------------------------------
 // requests about the stopped program
 
@@ -808,7 +879,9 @@ static void stack_trace(const Json *req) {
   int n = (int)XLENGTH(cur_frames);
   int start = (int)json_get_num(args, "startFrame", 0);
   int levels = (int)json_get_num(args, "levels", 0);
-  int end = levels > 0 && start + levels < n ? start + levels : n;
+  if (start < 0) start = 0;
+  if (start > n) start = n;
+  int end = levels > 0 && levels < n - start ? start + levels : n;
   Json *arr = json_arr();
   for (int i = start; i < end; i++) {
     SEXP f = VECTOR_ELT(cur_frames, i);
@@ -1905,17 +1978,48 @@ static void launch(const Json *req) {
   dap_event("initialized", NULL);
 }
 
+extern Rboolean R_Visible; // (R's own: whether the value of what it evaluated last is to be printed)
+
+// The script's statements, at the top level (inside R_ToplevelExec(), and nothing of rdap's on the
+// stack: see script_code() in rdap.R); visible values are printed. An error ends them, as with Rscript
+static void run_toplevel(void *data) {
+  SEXP code = data;
+  SEXP handlers = PROTECT(Rf_lang1(Rf_findVarInFrame(g_rdap_env, Rf_install("toplevel_handlers"))));
+  Rf_eval(handlers, R_GlobalEnv); // (here: R_ToplevelExec() starts without handlers)
+  UNPROTECT(1);
+  SEXP print = Rf_findFun(Rf_install("print"), R_BaseNamespace);
+  for (R_xlen_t i = 0; i < XLENGTH(code); i++) {
+    R_Visible = TRUE;
+    SEXP v = PROTECT(Rf_eval(VECTOR_ELT(code, i), R_GlobalEnv));
+    if (R_Visible) {
+      SEXP arg = TYPEOF(v) == LANGSXP || TYPEOF(v) == SYMSXP || TYPEOF(v) == PROMSXP ? Rf_lang2(R_QuoteSymbol, v) : v;
+      PROTECT(arg);
+      SEXP call = PROTECT(Rf_lang2(print, arg));
+      Rf_eval(call, R_GlobalEnv);
+      UNPROTECT(2);
+    }
+    UNPROTECT(1);
+  }
+}
+
 static void run_program(void) {
   atomic_store(&g_state, ST_RUNNING);
   step_mode = stop_on_entry ? STEP_INTO : STEP_NONE;
-  SEXP fn = Rf_findVarInFrame(g_rdap_env, Rf_install("run_file"));
   SEXP arg = PROTECT(Rf_mkString(program));
   SEXP pkg = PROTECT(package_root ? Rf_mkString(package_root) : R_NilValue);
   SEXP tt = PROTECT(Rf_ScalarLogical(testthat));
-  SEXP call = PROTECT(Rf_lang4(fn, arg, pkg, tt));
+  SEXP call = PROTECT(Rf_lang4(Rf_findVarInFrame(g_rdap_env, Rf_install("script_code")), arg, pkg, tt));
   int err = 0;
-  R_tryEval(call, R_GlobalEnv, &err); // (errors print)
-  UNPROTECT(4);
+  SEXP code = R_tryEval(call, R_GlobalEnv, &err); // (errors print)
+  PROTECT(code = err ? R_NilValue : code);
+  if (!err && code == R_NilValue) { // a document
+    SETCAR(call, Rf_findVarInFrame(g_rdap_env, Rf_install("run_file")));
+    R_tryEval(call, R_GlobalEnv, &err);
+  } else if (!err) {
+    err = !R_ToplevelExec(run_toplevel, code);
+    if (!err) rdap_program_end();
+  }
+  UNPROTECT(5);
   capture_drain();
   atomic_store(&g_state, ST_DONE);
   step_mode = STEP_NONE;
@@ -1938,11 +2042,12 @@ void debugger_crash_location(char *buf, size_t n) {
 }
 
 void debugger_quit(int status) {
-  capture_drain();
+  capture_end();
   Json *body = json_obj();
   json_set(body, "exitCode", json_num(status));
   dap_event("exited", body);
   dap_event("terminated", NULL);
+  atomic_store(&g_state, ST_DONE); // (an exit of the program's own)
   exit_now(status);
 }
 
@@ -2068,10 +2173,8 @@ void debugger_service_running(void) {
 bool debugger_reader_hook(Json *m) {
   int state = atomic_load(&g_state);
   if (strcmp(json_get_str(m, "type", ""), "eof") == 0) {
-    if (state == ST_RUNNING) {
-      terminal_close();
-      _exit(0); // the client is gone, and R is busy
-    }
+    // the client is gone, and R is busy (the program runs, or an evaluation that may never end)
+    if (state == ST_RUNNING || atomic_load(&user_code) > 0) exit_from_reader();
     return false;
   }
   const char *cmd = json_get_str(m, "command", "");
@@ -2087,8 +2190,7 @@ bool debugger_reader_hook(Json *m) {
     dap_respond(m, true, NULL, NULL);
     if (strcmp(cmd, "terminate") == 0) dap_event("terminated", NULL);
     json_free(m);
-    terminal_close();
-    _exit(0);
+    exit_from_reader();
   }
   return false;
 }

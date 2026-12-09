@@ -27,6 +27,7 @@ extern volatile int g_forked; // this is a forked child (parallel::mclapply): it
 
 void capture_start(void); // fd 1/2 -> output events (call before R starts)
 void capture_drain(void); // forward what is still buffered in the pipes
+void capture_end(void);   // ... and the rest of a character cut short (when exiting)
 bool rhost_init(int nargs, char **args, char *err, size_t errlen);
 void rhost_set_terminal(int fd); // the program's console: this terminal
 void rhost_terminal_write(const char *s);
@@ -52,6 +53,7 @@ SEXP rdap_exception(SEXP header, SEXP message, SEXP kind, SEXP condition);
 SEXP rdap_swap_body(SEXP fn, SEXP body);
 SEXP rdap_instrument_closures(SEXP fns, SEXP paths);
 SEXP rdap_env_bindings(SEXP env);
+SEXP rdap_peek(SEXP name, SEXP env, SEXP functions);
 SEXP rdap_scope_end(SEXP target);
 SEXP rdap_program_end(void);
 

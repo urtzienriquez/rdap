@@ -11,6 +11,7 @@ C_scope_end <- NULL
 C_swap_body <- NULL
 C_instrument_closures <- NULL
 C_program_end <- NULL
+C_peek <- NULL
 
 init <- function() {
   sym <- function(name) getNativeSymbolInfo(name, "(embedding)")
@@ -21,6 +22,7 @@ init <- function() {
   C_swap_body <<- sym("rdap_swap_body")
   C_instrument_closures <<- sym("rdap_instrument_closures")
   C_program_end <<- sym("rdap_program_end")
+  C_peek <<- sym("rdap_peek")
   # warnings print as they happen (nothing prints the deferred ones: there's no REPL); code the
   # program parses itself keeps its source references
   options(warn = 1L, keep.source = TRUE)
@@ -36,23 +38,32 @@ probe_symbol <- function() getNativeSymbolInfo("rdap_probe", "(embedding)")$addr
 # ------------------------------------------------------------------------------------------------
 # running code
 
-# Runs a script like Rscript does (visible values are printed). `.rdap_script` marks the frame as
-# a script's (see stack()); errors that nothing handles reach on_error() with the stack intact.
+# A script runs as Rscript runs it: its statements one by one at the top level, from rdap's C code
+# (run_program()), with nothing of rdap's on the stack under them: sys.nframe() is 0 there, sys.call()
+# NULL, and an error's call is the program's ("Error: boom", not "Error in eval(...)"). This gets
+# it ready (its package loaded, ...); returns its code, instrumented (NULL: a document, which
+# run_file() runs)
+main_script <- NULL # (the script running so: its top level is a frame of stack()'s own)
+script_code <- function(path, package = NULL, testthat = FALSE) {
+  if (!is.null(document_kind(path))) return(NULL)
+  if (!is.null(package)) load_package(package, testthat)
+  if (testthat) suppressPackageStartupMessages(library(testthat))
+  code <- .Call(C_instrument, parse(path, keep.source = TRUE), path)
+  main_script <<- path
+  code
+}
+
+# Errors and warnings that nothing handles reach on_error() and on_warning() with their stack intact:
+# global calling handlers (the script's top level: no frame of their own)
+toplevel_handlers <- function() globalCallingHandlers(error = on_error, warning = on_warning)
+
+# Runs a document's chunks (run_document()). `.rdap_script` marks the frame as a script's (see
+# stack()); errors that nothing handles reach on_error() with the stack intact.
 run_file <- function(path, package = NULL, testthat = FALSE) {
-  document <- !is.null(document_kind(path))
-  if (!document) .rdap_script <- path # (a document's frame: run_document()'s)
   .rdap_envir <- globalenv()
   if (!is.null(package)) load_package(package, testthat)
   if (testthat) suppressPackageStartupMessages(library(testthat))
-  code <- if (!document) .Call(C_instrument, parse(path, keep.source = TRUE), path)
-  withCallingHandlers(
-    if (document) run_document(path) else for (e in code) {
-      r <- withVisible(eval(e, .rdap_envir))
-      if (r$visible) print(r$value)
-    },
-    error = on_error,
-    warning = on_warning
-  )
+  withCallingHandlers(run_document(path), error = on_error, warning = on_warning)
   .Call(C_program_end) # (watchpoints: the last statement's changes)
   invisible(NULL)
 }
@@ -303,27 +314,35 @@ stack_text <- function(frames) {
   }, ""), collapse = "\n")
 }
 
-# Replaces base::source() (attached ahead of base) so that sourced files get breakpoints too.
-# Anything this doesn't handle (connections, URLs, echo = TRUE) goes to base::source().
-source <- function(file, local = FALSE, echo = verbose, print.eval = echo, ...,
+# Replaces base::source() (attached ahead of base) so that sourced files get breakpoints too (and
+# source(exprs = parse(<file>)): the file's code). Anything this doesn't handle (connections, URLs,
+# echo = TRUE, code without a file) goes to base::source().
+source <- function(file, local = FALSE, echo = verbose, print.eval = echo, exprs, ...,
                    verbose = getOption("verbose"), chdir = FALSE, encoding = "unknown") {
-  plain <- is.character(file) && length(file) == 1L && !grepl("^[a-z]+://", file) &&
-    file.exists(file) && !isTRUE(echo) && length(list(...)) == 0L
-  if (!plain) {
-    return(base::source(file, local = local, echo = echo, print.eval = print.eval, ...,
+  if (isTRUE(local)) local <- parent.frame() # (base::source()'s would be this function's frame)
+  path <- if (!missing(file)) {
+    if (is.character(file) && length(file) == 1L && !grepl("^[a-z]+://", file) && file.exists(file))
+      normalizePath(file, mustWork = TRUE) else NA_character_
+  } else if (!missing(exprs) && is.expression(exprs) && !is.null(attr(exprs, "srcref"))) {
+    srcfile_path(attr(attr(exprs, "srcref")[[1L]], "srcfile"))
+  } else NA_character_
+  if (is.na(path) || isTRUE(echo) || length(list(...)) > 0L) {
+    return(base::source(file, local = local, echo = echo, print.eval = print.eval, exprs = exprs, ...,
                         verbose = verbose, chdir = chdir, encoding = encoding))
   }
-  .rdap_envir <- if (isTRUE(local)) parent.frame()
-    else if (isFALSE(local)) globalenv()
+  .rdap_envir <- if (isFALSE(local)) globalenv()
     else if (is.environment(local)) local
     else stop("'local' must be TRUE, FALSE or an environment")
-  path <- normalizePath(file, mustWork = TRUE)
   .rdap_script <- path
-  if (chdir) {
-    owd <- setwd(dirname(path))
-    on.exit(setwd(owd), add = TRUE)
+  if (missing(file)) {
+    code <- .Call(C_instrument, exprs, path)
+  } else {
+    if (chdir) {
+      owd <- setwd(dirname(path))
+      on.exit(setwd(owd), add = TRUE)
+    }
+    code <- .Call(C_instrument, parse(path, keep.source = TRUE, encoding = encoding), path)
   }
-  code <- .Call(C_instrument, parse(path, keep.source = TRUE, encoding = encoding), path)
   res <- list(value = NULL, visible = FALSE)
   for (e in code) {
     res <- withVisible(eval(e, .rdap_envir))
@@ -388,7 +407,6 @@ call_head <- function(call) {
 # (`exception`), it's where the signalling started.
 stack <- function(top, exception) {
   n <- sys.nframe() - 1L
-  if (n < 1L) return(list())
   calls <- sys.calls()[seq_len(n)]
   frames <- sys.frames()[seq_len(n)]
   if (exception) {
@@ -402,6 +420,11 @@ stack <- function(top, exception) {
   }
   shown <- list()
   i <- 1L
+  if (!is.null(main_script)) { # the script's top level (no frame: see script_code())
+    shown[[1L]] <- list(kind = "script", raw = 0L, name = basename(main_script), env = globalenv(),
+                        path = main_script, line = NULL)
+    while (i <= n && call_head(calls[[i]]) %in% script_plumbing) i <- i + 1L
+  }
   while (i <= n) {
     env <- frames[[i]]
     if (exists(".rdap_script", envir = env, inherits = FALSE)) {
@@ -540,7 +563,8 @@ value_children <- function(x, evalname) {
   if (is.data.frame(x)) {
     return(c(elements(x, 1L, length(x), evalname),
              list(row("[rows]", sprintf("%d rows", nrow(x)), "", NULL,
-                      structure(list(obj = x, from = 1L, to = nrow(x), evalname = evalname), class = "rdap_rows")))))
+                      if (nrow(x) > 0L) structure(list(obj = x, from = 1L, to = nrow(x), evalname = evalname),
+                                                  class = "rdap_rows")))))
   }
   if (is.matrix(x)) return(matrix_rows(x, 1L, nrow(x), evalname))
   if (is.factor(x)) {
@@ -571,6 +595,7 @@ ranges <- function(x, from, to, evalname, class) {
 
 # a data frame's rows: each one's cells
 df_rows <- function(x, from, to, evalname) {
+  if (to < from) return(list()) # (none: a data frame without rows)
   if (to - from + 1L > 100L) return(ranges(x, from, to, evalname, "rdap_rows"))
   rn <- if (is.character(attr(x, "row.names"))) rownames(x) else NULL
   lapply(seq.int(from, to), function(i) {
@@ -583,6 +608,7 @@ df_rows <- function(x, from, to, evalname) {
 
 # a matrix's rows
 matrix_rows <- function(x, from, to, evalname) {
+  if (to < from) return(list())
   if (to - from + 1L > 100L) return(ranges(x, from, to, evalname, "rdap_matrix_rows"))
   rn <- rownames(x)
   lapply(seq.int(from, to), function(i) {
@@ -594,6 +620,7 @@ matrix_rows <- function(x, from, to, evalname) {
 }
 
 elements <- function(x, from, to, evalname) {
+  if (to < from) return(list())
   if (to - from + 1L > 100L) return(ranges(x, from, to, evalname, "rdap_range"))
   nms <- names(x)
   listy <- is.list(x) || is.expression(x)
@@ -821,7 +848,9 @@ value_of <- function(text, env) eval(parse(text = text), env)
 
 # What stepping into `expr` (a statement, in the frame `env`) should go into: the closures it calls
 # that have no probes (not base R's: stepping into eval() or stop() would only be noise), and for
-# a UseMethod() the method it dispatches to. list(fns, labels)
+# a UseMethod() the method it dispatches to. list(fns, labels). Nothing of the program's runs:
+# values are peeked at (an argument not evaluated yet stays so: print(x), x a promise of g(), would
+# otherwise run g() here, with its breakpoints off)
 step_targets <- function(expr, env, all = FALSE) { # (all: also those with probes)
   fns <- list()
   labels <- character()
@@ -840,11 +869,11 @@ step_targets <- function(expr, env, all = FALSE) { # (all: also those with probe
     if (is.symbol(h)) {
       name <- as.character(h)
       if (name %in% c("quote", "bquote", "~", "function")) return()
-      f <- get0(name, envir = env, mode = "function")
+      f <- peek(name, env, TRUE)
       if (name == "UseMethod") method_of(e, env, add)
       else if (is_base_generic(f) && length(e) >= 2L && is.symbol(e[[2L]])) {
         # print(x): (base's) generic's method for x (only a variable: nothing evaluated)
-        obj <- get0(as.character(e[[2L]]), envir = env)
+        obj <- peek(as.character(e[[2L]]), env)
         if (!is.null(obj)) dispatch(name, obj, env, add)
       } else add(f, name)
     } else if (is.call(h) && (identical(h[[1L]], quote(`::`)) || identical(h[[1L]], quote(`:::`)))) {
@@ -862,13 +891,17 @@ step_targets <- function(expr, env, all = FALSE) { # (all: also those with probe
 
 # the S3 method UseMethod(generic[, object]) in `env` (the generic's frame) dispatches to
 method_of <- function(call, env, add) {
-  generic <- eval(call[[2L]], env)
-  obj <- if (length(call) >= 3L) eval(call[[3L]], env) else {
+  generic <- peek_arg(call[[2L]], env)
+  obj <- if (length(call) >= 3L) peek_arg(call[[3L]], env) else {
     first <- names(formals(sys.function(which_frame(env))))[1L]
-    if (is.na(first) || first == "...") return() else get(first, envir = env)
+    if (is.na(first) || first == "...") return() else peek(first, env)
   }
-  dispatch(generic, obj, env, add)
+  if (is.character(generic) && length(generic) == 1L && !is.null(obj)) dispatch(generic, obj, env, add)
 }
+
+# the value of `name` in `env`, without running code (NULL: it would take that)
+peek <- function(name, env, functions = FALSE) .Call(C_peek, name, env, functions)
+peek_arg <- function(e, env) if (is.symbol(e)) peek(as.character(e), env) else if (is.call(e)) NULL else e
 
 dispatch <- function(generic, obj, env, add) {
   for (cls in c(.class2(obj), "default")) {
